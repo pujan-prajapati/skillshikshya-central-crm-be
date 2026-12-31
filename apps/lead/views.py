@@ -2,8 +2,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery, Sum
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models import Avg, Count, DecimalField, F, FloatField, IntegerField, Max, OuterRef, Prefetch, Q, Subquery, Sum, Value
+from django.db.models.functions import Cast, Coalesce, Greatest, NullIf, Round, TruncDate
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -20,6 +20,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 
 from apps.global_config.search import SearchFilter
 from apps.lead import dead, services
+from apps.lead.call_log import NEPAL, export_calls, scope_call_branch
 from apps.lead.students import student_q, wants_students
 from apps.lead.models import (
     LearningMode, Institution, Province, City, LeadSource, Campaign, LeadStatus, LeadPriority,
@@ -65,7 +66,7 @@ from apps.lead.filters import (
 )
 from apps.global_config.pagination import CustomPagination
 from apps.workspace.context import current_workspace_id
-from apps.global_config.permissions import IsStaffOrHasPermission, OPEN, ReadRights, can, needs, needs_any
+from apps.global_config.permissions import IsStaffOrHasPermission, OPEN, STAFF, ReadRights, can, needs, needs_any
 from apps.lead.followup_owner import check_owner, record, snapshot
 from apps.lead.followup_time import reminder_for
 
@@ -1421,6 +1422,7 @@ class GlobalPaymentViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
 class GlobalCallViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
     """Flat, cross-lead call log. Newest calls first by default."""
     read_perm = 'lead.view_leadcall'
+    read_perms = {'branches': STAFF}
     queryset = LeadCall.objects.none()
     serializer_class = GlobalCallSerializer
     pagination_class = CustomPagination
@@ -1430,32 +1432,60 @@ class GlobalCallViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
         'caller', 'phone_number', 'outcome', 'notes', 'lead__full_name',
         'lead__reference_number',
     ]
-    ordering_fields = ['call_timestamp', 'duration_seconds', 'created_at']
-    ordering = ['-call_timestamp']
+    ordering_fields = ['call_timestamp', 'duration_seconds', 'created_at', 'id']
+    ordering = ['-call_timestamp', '-id']
 
     def get_queryset(self):
-        return LeadCall.objects.select_related(
-            'lead', 'created_by', 'recording',
+        return scope_call_branch(
+            LeadCall.objects.select_related('lead', 'created_by', 'recording'), self.request.user,
         )
 
     @action(detail=False, methods=['get'])
     def summary(self, request):
-        """Totals for the calls the same filters pick: count, talk time, in/out."""
+        """Totals and breakdowns for every call matching the list filters."""
         calls = self.filter_queryset(self.get_queryset()).order_by()
+        connected = Count('id', filter=Q(duration_seconds__gt=0))
+        rate = Cast(connected, DecimalField(max_digits=20, decimal_places=6)) / NullIf(Count('id'), 0)
         totals = calls.aggregate(
-            calls=Count('id'),
-            talk_seconds=Coalesce(Sum('duration_seconds'), 0),
+            total_calls=Count('id'),
             inbound=Count('id', filter=Q(direction=LeadCall.Direction.INBOUND)),
             outbound=Count('id', filter=Q(direction=LeadCall.Direction.OUTBOUND)),
-            leads=Count('lead', distinct=True),
+            total_seconds=Coalesce(Sum('duration_seconds'), 0),
+            avg_seconds=Coalesce(Cast(Round(Avg('duration_seconds')), IntegerField()), 0),
+            connected_calls=connected,
+            connect_rate=Coalesce(Cast(Round(rate, precision=3), FloatField()), 0.0),
         )
-        totals['average_seconds'] = (
-            round(totals['talk_seconds'] / totals['calls']) if totals['calls'] else 0
+        hours, remainder = divmod(totals['total_seconds'], 3600)
+        minutes, seconds = divmod(remainder, 60)
+        by_day = (
+            calls.values(date=TruncDate('call_timestamp', tzinfo=NEPAL))
+            .annotate(calls=Count('id'), seconds=Sum('duration_seconds'))
+            .order_by('date')
         )
-        return Response(totals)
+        by_user = (
+            calls.values(user_id=F('created_by_id'), name=Coalesce('created_by__name', Value('Unknown')))
+            .annotate(calls=Count('id'), seconds=Sum('duration_seconds'))
+            .order_by('-calls', F('user_id').asc(nulls_last=True))[:10]
+        )
+        return Response({
+            **totals,
+            'total_formatted': f'{hours:02}:{minutes:02}:{seconds:02}',
+            'by_day': list(by_day),
+            'by_user': list(by_user),
+        })
+
+    @action(detail=False, methods=['get'])
+    def export(self, request):
+        return export_calls(self.filter_queryset(self.get_queryset()), request)
+
+    @action(detail=False, methods=['get'])
+    def branches(self, request):
+        from apps.branch.models import Branch
+
+        return Response(list(Branch.objects.order_by('name', 'id').values('id', 'name')))
 
     def get_permissions(self):
-        if self.action in ['list', 'retrieve', 'summary']:
+        if self.action in ['list', 'retrieve', 'summary', 'export', 'branches']:
             return [IsAuthenticated()]
         return [IsAuthenticated(), IsStaffOrHasPermission()]
 
@@ -2246,7 +2276,11 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
         outcome_status = serializer.validated_data.get('status')
         new_course = serializer.validated_data.get('switch_course')
         next_batch = serializer.validated_data.get('next_batch')
-        create_call = lambda: serializer.save(lead=lead, created_by=self.request.user)  # noqa: E731
+        def create_call():
+            return serializer.save(
+                lead=lead, created_by=self.request.user,
+                branch_id=lead.branch_id or self.request.user.branch_id,
+            )
         if serializer.validated_data.get('direction') == LeadCall.Direction.WHATSAPP:
             # A WhatsApp call uses no call minutes.
             instance = create_call()

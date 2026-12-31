@@ -343,6 +343,7 @@ class LeadCallFilter(django_filters.FilterSet):
 
 
 class GlobalCallFilter(django_filters.FilterSet):
+    branch_id = django_filters.NumberFilter(field_name='call_branch_id')
     caller = django_filters.CharFilter(lookup_expr='icontains')
     notes = django_filters.CharFilter(lookup_expr='icontains')
     call_timestamp__gte = django_filters.DateTimeFilter(field_name='call_timestamp', lookup_expr='gte')
