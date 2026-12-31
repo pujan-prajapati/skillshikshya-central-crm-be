@@ -284,14 +284,64 @@ class GlobalCallListTests(APITestCase):
             created_by=self.counselor, branch=self.branch,
         )
         data = self.client.get('/api/calls/summary/').data
-        self.assertEqual(data, {
-            'calls': 3, 'talk_seconds': 330, 'inbound': 1, 'outbound': 2,
-            'leads': 2, 'average_seconds': 110,
-        })
+        self.assertEqual(data['total_calls'], 3)
+        self.assertEqual(data['calls'], 3)
+        self.assertEqual(data['inbound'], 1)
+        self.assertEqual(data['outbound'], 2)
+        self.assertEqual(data['total_seconds'], 330)
+        self.assertEqual(data['total_formatted'], '00:05:30')
+        self.assertEqual(data['avg_seconds'], 110)
+        self.assertEqual(data['average_seconds'], 110)
+        self.assertEqual(data['connected_calls'], 2)
+        self.assertAlmostEqual(data['connect_rate'], 0.667, places=3)
+        self.assertEqual(data['leads'], 2)
+        self.assertEqual(data['by_user'][0]['user_id'], self.counselor.id)
+        self.assertEqual(data['by_user'][0]['name'], 'Counselor Nine')
+        self.assertEqual(data['by_user'][0]['calls'], 2)
+        self.assertEqual(data['by_user'][0]['seconds'], 270)
+
         data = self.client.get('/api/calls/summary/', {'direction': 'inbound'}).data
-        self.assertEqual((data['calls'], data['talk_seconds'], data['leads']), (1, 60, 1))
+        self.assertEqual((data['total_calls'], data['total_seconds'], data['leads']), (1, 60, 1))
+        self.assertEqual(data['connect_rate'], 1.0)
+
         data = self.client.get('/api/calls/summary/', {'search': 'nobody'}).data
-        self.assertEqual((data['calls'], data['average_seconds']), (0, 0))
+        self.assertEqual(data['total_calls'], 0)
+        self.assertEqual(data['total_seconds'], 0)
+        self.assertEqual(data['total_formatted'], '00:00:00')
+        self.assertEqual(data['avg_seconds'], 0)
+        self.assertEqual(data['connected_calls'], 0)
+        self.assertEqual(data['connect_rate'], 0)
+        self.assertEqual(data['by_day'], [])
+        self.assertEqual(data['by_user'], [])
+
+    def test_summary_groups_days_in_nepal_time_and_handles_unknown_user(self):
+        from datetime import datetime, timezone as dt_tz
+        from apps.lead.models import LeadCall
+
+        LeadCall.objects.all().delete()
+        # 2026-10-28 20:00 UTC is 2026-10-29 01:45 NPT -> belongs to 2026-10-29
+        LeadCall.objects.create(
+            lead=self.lead,
+            call_timestamp=datetime(2026, 10, 28, 20, 0, tzinfo=dt_tz.utc),
+            direction='outbound', caller='Anon', phone_number='9811111111',
+            duration_seconds=120, created_by=None, branch=self.branch,
+        )
+        # 2026-10-28 17:15 UTC is 2026-10-28 23:00 NPT -> belongs to 2026-10-28
+        LeadCall.objects.create(
+            lead=self.lead,
+            call_timestamp=datetime(2026, 10, 28, 17, 15, tzinfo=dt_tz.utc),
+            direction='inbound', caller='Counselor Nine', phone_number='9811111111',
+            duration_seconds=0, created_by=self.counselor, branch=self.branch,
+        )
+        data = self.client.get('/api/calls/summary/').data
+        self.assertEqual(data['by_day'], [
+            {'date': '2026-10-28', 'calls': 1, 'seconds': 0},
+            {'date': '2026-10-29', 'calls': 1, 'seconds': 120},
+        ])
+        unknown = next(u for u in data['by_user'] if u['user_id'] is None)
+        self.assertEqual(unknown['name'], 'Unknown')
+        self.assertEqual(unknown['calls'], 1)
+        self.assertEqual(unknown['seconds'], 120)
 
     def test_search(self):
         response = self.client.get('/api/calls/?search=Counselor Nine')

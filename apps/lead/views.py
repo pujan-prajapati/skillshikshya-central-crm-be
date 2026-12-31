@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from django.db import transaction
 from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery, Sum
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models.functions import Coalesce, Greatest, TruncDate
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -1440,7 +1441,7 @@ class GlobalCallViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=['get'])
     def summary(self, request):
-        """Totals for the calls the same filters pick: count, talk time, in/out."""
+        """Totals, daily buckets (NPT), and top 10 callers for the filtered calls."""
         calls = self.filter_queryset(self.get_queryset()).order_by()
         totals = calls.aggregate(
             calls=Count('id'),
@@ -1448,11 +1449,63 @@ class GlobalCallViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
             inbound=Count('id', filter=Q(direction=LeadCall.Direction.INBOUND)),
             outbound=Count('id', filter=Q(direction=LeadCall.Direction.OUTBOUND)),
             leads=Count('lead', distinct=True),
+            connected_calls=Count('id', filter=Q(duration_seconds__gt=0)),
         )
-        totals['average_seconds'] = (
-            round(totals['talk_seconds'] / totals['calls']) if totals['calls'] else 0
-        )
-        return Response(totals)
+        total_calls = totals['calls']
+        total_seconds = totals['talk_seconds']
+        avg_seconds = round(total_seconds / total_calls) if total_calls else 0
+        connected_calls = totals['connected_calls']
+        connect_rate = round(connected_calls / total_calls, 3) if total_calls else 0
+        hours, rem = divmod(int(total_seconds), 3600)
+        minutes, secs = divmod(rem, 60)
+        total_formatted = f'{hours:02d}:{minutes:02d}:{secs:02d}'
+
+        nepal_tz = ZoneInfo('Asia/Kathmandu')
+        by_day = [
+            {
+                'date': row['day'].isoformat(),
+                'calls': row['calls'],
+                'seconds': row['seconds'],
+            }
+            for row in (
+                calls.annotate(day=TruncDate('call_timestamp', tzinfo=nepal_tz))
+                .values('day')
+                .annotate(calls=Count('id'), seconds=Coalesce(Sum('duration_seconds'), 0))
+                .order_by('day')
+            )
+            if row['day'] is not None
+        ]
+        by_user = [
+            {
+                'user_id': row['created_by_id'],
+                'name': row['created_by__name'] or 'Unknown',
+                'calls': row['calls'],
+                'seconds': row['seconds'],
+            }
+            for row in (
+                calls.values('created_by_id', 'created_by__name')
+                .annotate(calls=Count('id'), seconds=Coalesce(Sum('duration_seconds'), 0))
+                .order_by('-calls', '-seconds', 'created_by_id')[:10]
+            )
+        ]
+
+        return Response({
+            'total_calls': total_calls,
+            'inbound': totals['inbound'],
+            'outbound': totals['outbound'],
+            'total_seconds': total_seconds,
+            'total_formatted': total_formatted,
+            'avg_seconds': avg_seconds,
+            'connected_calls': connected_calls,
+            'connect_rate': connect_rate,
+            'by_day': by_day,
+            'by_user': by_user,
+            # Legacy keys kept for backwards compatibility
+            'calls': total_calls,
+            'talk_seconds': total_seconds,
+            'leads': totals['leads'],
+            'average_seconds': avg_seconds,
+        })
 
     def get_permissions(self):
         if self.action in ['list', 'retrieve', 'summary']:
