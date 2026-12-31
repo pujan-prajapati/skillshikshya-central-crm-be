@@ -343,6 +343,51 @@ class GlobalCallListTests(APITestCase):
         self.assertEqual(unknown['calls'], 1)
         self.assertEqual(unknown['seconds'], 120)
 
+    def test_export_csv_headers_bom_filters_and_formula_safety(self):
+        import csv
+        import io
+        from zoneinfo import ZoneInfo
+        from django.utils import timezone as tz
+        from apps.lead.models import LeadCall
+
+        nep_lead = Lead.objects.create(full_name='सीता कुमारी', phone='9800001234')
+        LeadCall.objects.create(
+            lead=nep_lead,
+            call_timestamp=self.recent_call.call_timestamp,
+            direction='outbound',
+            caller='Shikhar',
+            phone_number='9800001234',
+            duration_seconds=259,
+            outcome='Interested',
+            notes='=HYPERLINK("http://evil.example","Click")',
+            created_by=self.counselor,
+            branch=self.branch,
+        )
+
+        response = self.client.get('/api/calls/export/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'text/csv; charset=utf-8')
+        today_str = tz.localtime(tz.now(), ZoneInfo('Asia/Kathmandu')).date().isoformat()
+        self.assertIn(f'filename="calls-{today_str}.csv"', response['Content-Disposition'])
+
+        raw = b''.join(response.streaming_content)
+        self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
+        rows = list(csv.reader(io.StringIO(raw.decode('utf-8-sig'))))
+        self.assertEqual(rows[0], [
+            'Date & time (NPT)', 'Direction', 'Lead', 'Reference', 'Phone',
+            'Caller', 'Logged by', 'Duration (MM:SS)', 'Seconds', 'Outcome',
+            'Notes', 'Recording',
+        ])
+        self.assertEqual(len(rows), 4)  # header + 3 calls
+        nep_row = next(r for r in rows[1:] if r[2] == 'सीता कुमारी')
+        self.assertEqual(nep_row[7], '04:19')
+        self.assertEqual(nep_row[8], '259')
+        self.assertEqual(nep_row[10], '\'=HYPERLINK("http://evil.example","Click")')
+
+        filtered = self.client.get('/api/calls/export/', {'direction': 'inbound'})
+        f_rows = list(csv.reader(io.StringIO(b''.join(filtered.streaming_content).decode('utf-8-sig'))))
+        self.assertEqual(len(f_rows), 2)  # header + 1 inbound call
+
     def test_search(self):
         response = self.client.get('/api/calls/?search=Counselor Nine')
         self.assertEqual(response.data['count'], 1)

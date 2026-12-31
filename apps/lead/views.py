@@ -1,3 +1,4 @@
+import csv
 from datetime import datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -5,7 +6,7 @@ from zoneinfo import ZoneInfo
 from django.db import transaction
 from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery, Sum
 from django.db.models.functions import Coalesce, Greatest, TruncDate
-from django.http import HttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -1507,8 +1508,75 @@ class GlobalCallViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
             'average_seconds': avg_seconds,
         })
 
+    @action(detail=False, methods=['get'], url_path='export')
+    def export(self, request):
+        """Stream all calls matching the current filters as a UTF-8 BOM CSV."""
+        from apps.callminutes.utils import format_duration
+
+        nepal_tz = ZoneInfo('Asia/Kathmandu')
+        calls = self.filter_queryset(self.get_queryset())
+        today_str = timezone.localtime(timezone.now(), nepal_tz).date().isoformat()
+
+        def safe_cell(value):
+            if value is None:
+                return ''
+            text = str(value)
+            if text.startswith(('=', '+', '-', '@')):
+                return f"'{text}"
+            return text
+
+        class Echo:
+            def write(self, value):
+                return value
+
+        def row_iter():
+            writer = csv.writer(Echo())
+            yield '\ufeff'
+            yield writer.writerow([
+                'Date & time (NPT)',
+                'Direction',
+                'Lead',
+                'Reference',
+                'Phone',
+                'Caller',
+                'Logged by',
+                'Duration (MM:SS)',
+                'Seconds',
+                'Outcome',
+                'Notes',
+                'Recording',
+            ])
+            for call in calls.iterator(chunk_size=1000):
+                dt_npt = (
+                    timezone.localtime(call.call_timestamp, nepal_tz).strftime('%Y-%m-%d %H:%M:%S')
+                    if call.call_timestamp
+                    else ''
+                )
+                seconds = call.duration_seconds or 0
+                lead_name = call.lead.display_name if call.lead_id else ''
+                lead_ref = call.lead.reference_number if call.lead_id else ''
+                logged_by = call.created_by.name if call.created_by_id else ''
+                yield writer.writerow([
+                    dt_npt,
+                    safe_cell(call.direction),
+                    safe_cell(lead_name),
+                    safe_cell(lead_ref),
+                    safe_cell(call.phone_number),
+                    safe_cell(call.caller),
+                    safe_cell(logged_by),
+                    format_duration(seconds),
+                    seconds,
+                    safe_cell(call.outcome),
+                    safe_cell(call.notes),
+                    safe_cell(call.recording_url),
+                ])
+
+        response = StreamingHttpResponse(row_iter(), content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = f'attachment; filename="calls-{today_str}.csv"'
+        return response
+
     def get_permissions(self):
-        if self.action in ['list', 'retrieve', 'summary']:
+        if self.action in ['list', 'retrieve', 'summary', 'export']:
             return [IsAuthenticated()]
         return [IsAuthenticated(), IsStaffOrHasPermission()]
 
