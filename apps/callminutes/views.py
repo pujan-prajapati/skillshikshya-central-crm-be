@@ -5,24 +5,40 @@ from django.db.models import Prefetch
 from rest_framework import generics, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.filters import SearchFilter, OrderingFilter
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 
 from apps.account.models import User
+from apps.callminutes.balances import balance_subquery
+from apps.callminutes.filters import CallMinutesTransactionFilter
 from apps.callminutes.models import CallMinutesTransaction
 from apps.callminutes.serializers import (
     CallMinutesTransactionSerializer, UserCallBalanceSerializer,
 )
 from apps.callminutes.services import add_minutes
 from apps.global_config.pagination import CustomPagination
+from apps.global_config.permissions import OPEN, ReadRights, can, reads, screen
 
 DEFAULT_NESTED_LIMIT = 10
+
+
+class BalanceOrdering(OrderingFilter):
+    """?ordering=call_seconds_balance sorts by the current workspace's balance."""
+
+    def remove_invalid_fields(self, queryset, fields, view, request):
+        fields = [f.replace('call_seconds_balance', 'balance_seconds') for f in fields]
+        return super().remove_invalid_fields(queryset, fields, view, request)
+
 MAX_NESTED_LIMIT = 50
+
+# Staff, or a role with it, see everyone's call minutes; adding minutes is
+# callminutes.add_callminutestransaction.
+SEE_ALL = 'callminutes.view_callminutestransaction'
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('callminutes.add_callminutestransaction')])
 def add_call_minutes(request, user_id):
     target = get_object_or_404(User, pk=user_id)
     amount = request.data.get('amount')
@@ -42,21 +58,40 @@ def add_call_minutes(request, user_id):
     }, status=status.HTTP_200_OK)
 
 
-class CallMinutesTransactionListView(generics.ListAPIView):
+class CallMinutesTransactionListView(ReadRights, generics.ListAPIView):
+    read_perm = SEE_ALL
     serializer_class = CallMinutesTransactionSerializer
     pagination_class = CustomPagination
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
         return (
             CallMinutesTransaction.objects
             .filter(user_id=self.kwargs['user_id'])
-            .select_related('user', 'created_by', 'call')
+            .select_related('user', 'created_by', 'call__lead')
         )
 
 
+class CallMinutesLogView(ReadRights, generics.ListAPIView):
+    """Call minutes history: staff and users with "See everyone's call minutes"
+    see everyone's (?user= narrows it to one person), everyone else sees their own."""
+    read_perm = OPEN
+    serializer_class = CallMinutesTransactionSerializer
+    pagination_class = CustomPagination
+    permission_classes = [IsAuthenticated]
+    filter_backends = [DjangoFilterBackend, SearchFilter]
+    filterset_class = CallMinutesTransactionFilter
+    search_fields = ['user__name', 'user__email', 'note', 'call__lead__full_name']
+
+    def get_queryset(self):
+        qs = CallMinutesTransaction.objects.select_related('user', 'created_by', 'call__lead')
+        if not can(self.request.user, SEE_ALL):
+            return qs.filter(user=self.request.user)
+        return qs
+
+
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, reads(OPEN)])
 def my_call_minutes(request):
     recent = CallMinutesTransaction.objects.filter(user=request.user)[:10]
     balance = request.user.call_seconds_balance
@@ -68,14 +103,15 @@ def my_call_minutes(request):
     })
 
 
-class CallBalanceListView(generics.ListAPIView):
-    """Staff-only: every active user's call balance with recent activity."""
+class CallBalanceListView(ReadRights, generics.ListAPIView):
+    """Every active user's call balance with recent activity."""
+    read_perm = SEE_ALL
     serializer_class = UserCallBalanceSerializer
     pagination_class = CustomPagination
-    permission_classes = [IsAdminUser]
-    filter_backends = [SearchFilter, OrderingFilter]
+    permission_classes = [IsAuthenticated]
+    filter_backends = [SearchFilter, BalanceOrdering]
     search_fields = ['name', 'email']
-    ordering_fields = ['name', 'email', 'call_seconds_balance']
+    ordering_fields = ['name', 'email', 'balance_seconds']
     ordering = ['name']
 
     def _nested_limit(self, param):
@@ -91,6 +127,7 @@ class CallBalanceListView(generics.ListAPIView):
         recent_txns = CallMinutesTransaction.objects.order_by('-created_at')
         return (
             User.objects.filter(is_active=True)
+            .annotate(balance_seconds=balance_subquery())
             .prefetch_related(
                 Prefetch(
                     'call_minutes_transactions',

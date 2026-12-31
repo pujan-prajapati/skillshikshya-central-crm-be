@@ -5,6 +5,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.branch.models import Branch
+from apps.callminutes.balances import set_balance
 from apps.callminutes.models import CallMinutesTransaction
 from apps.lead.models import Lead, LeadCall
 
@@ -16,16 +17,16 @@ class CallMinutesBase(APITestCase):
         self.admin = User.objects.create_user(
             email='admin@test.com', name='Admin', password='pass', is_staff=True,
         )
-        self.admin.call_seconds_balance = 100 * 60  # 100 minutes
-        self.admin.save()
+        set_balance(self.admin, 100 * 60)  # 100 minutes
         self.counselor = User.objects.create_user(
             email='c@test.com', name='Counselor', password='pass',
         )
-        self.counselor.call_seconds_balance = 10 * 60  # 10 minutes
-        self.counselor.save()
+        set_balance(self.counselor, 10 * 60)  # 10 minutes
         self.branch = Branch.objects.create(name='Kathmandu', code='KTM')
+        # Only the lead's counselor logs its calls.
         self.lead = Lead.objects.create(
             full_name='Test Lead', phone='9800000009', branch=self.branch,
+            assigned_counselor=self.counselor,
         )
         now = timezone.now().isoformat()
         self.call_payload = {
@@ -83,8 +84,7 @@ class CallDeductionTests(CallMinutesBase):
 
     def test_partial_minute_not_rounded_up(self):
         # 9 min 30 sec -> charges exactly 570s, not 600s
-        self.counselor.call_seconds_balance = 100 * 60
-        self.counselor.save()
+        set_balance(self.counselor, 100 * 60)
         response = self._post_call({'duration_seconds': 570})
         self.assertEqual(response.data['seconds_used'], 570)
         self.assertEqual(response.data['remaining_seconds'], 100 * 60 - 570)
@@ -109,8 +109,7 @@ class CallDeductionTests(CallMinutesBase):
         self.assertEqual(self.counselor.call_seconds_balance, 555)
 
     def test_insufficient_balance_blocks_call(self):
-        self.counselor.call_seconds_balance = 0
-        self.counselor.save()
+        set_balance(self.counselor, 0)
         count_before = LeadCall.objects.count()
 
         # a call longer than the balance is rejected...
@@ -126,9 +125,9 @@ class CallDeductionTests(CallMinutesBase):
 
     def test_cannot_delete_call(self):
         # Even staff/superusers must not be able to delete call records.
-        self.client.force_authenticate(self.admin)
         response = self._post_call()
         call_id = response.data['id']
+        self.client.force_authenticate(self.admin)
         delete = self.client.delete(f'/api/leads/{self.lead.id}/calls/{call_id}/')
         self.assertEqual(delete.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
         self.assertTrue(LeadCall.objects.filter(pk=call_id).exists())
@@ -289,8 +288,7 @@ class FlexibleDurationAPITests(CallDeductionTests):
         )
 
     def test_duration_input_4_19(self):
-        self.counselor.call_seconds_balance = 100 * 60
-        self.counselor.save()
+        set_balance(self.counselor, 100 * 60)
         response = self._post_with_input('4:19')
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.data['duration_seconds'], 259)
@@ -299,8 +297,7 @@ class FlexibleDurationAPITests(CallDeductionTests):
         self.assertEqual(response.data['remaining_seconds'], 100 * 60 - 259)
 
     def test_duration_input_dot_and_leading_zero(self):
-        self.counselor.call_seconds_balance = 100 * 60
-        self.counselor.save()
+        set_balance(self.counselor, 100 * 60)
         for fmt in ('4.19', '04:19', '4m19s'):
             response = self._post_with_input(fmt)
             self.assertEqual(response.status_code, 201, msg=fmt)
@@ -348,8 +345,7 @@ class CallBalanceListTests(APITestCase):
         self.counselor = User.objects.create_user(
             email='cb@test.com', name='Counselor Bal', password='x',
         )
-        self.counselor.call_seconds_balance = 6000
-        self.counselor.save()
+        set_balance(self.counselor, 6000)
         CallMinutesTransaction.objects.create(
             user=self.counselor, amount=6000, type='topup',
             balance_after=6000,
@@ -358,8 +354,7 @@ class CallBalanceListTests(APITestCase):
             user=self.counselor, amount=-259, type='deduction',
             balance_after=5741,
         )
-        self.counselor.call_seconds_balance = 5741
-        self.counselor.save(update_fields=['call_seconds_balance'])
+        set_balance(self.counselor, 5741)
 
     def test_staff_can_list_all_active_users_with_nested(self):
         self.client.force_authenticate(self.staff)
@@ -407,3 +402,49 @@ class CallBalanceListTests(APITestCase):
         )
         row = next(r for r in response.data['results'] if r['id'] == self.counselor.id)
         self.assertLessEqual(len(row['recent_transactions']), 3)
+
+
+class CallMinutesHistoryTests(CallMinutesBase):
+    """GET /api/call-minutes/history/: staff see everyone's, others their own."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_authenticate(self.admin)
+        self.client.post(f'/api/users/{self.counselor.id}/call-minutes/add/', {'amount': 30, 'note': 'December'}, format='json')
+        self.client.post(f'/api/users/{self.admin.id}/call-minutes/add/', {'amount': 5}, format='json')
+        self.counselor.user_permissions.add(
+            Permission.objects.get(codename='add_leadcall', content_type__app_label='lead'),
+        )
+        self.client.force_authenticate(self.counselor)
+        self.assertEqual(self._post_call().status_code, 201)  # 90 seconds, with self.lead
+
+    def test_staff_see_everyone_and_can_narrow_to_one_person(self):
+        self.client.force_authenticate(self.admin)
+        response = self.client.get('/api/call-minutes/history/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['count'], 3)
+        mine = self.client.get('/api/call-minutes/history/', {'user': self.counselor.id})
+        self.assertEqual(mine.data['count'], 2)
+        topups = self.client.get('/api/call-minutes/history/', {'user': self.counselor.id, 'type': 'topup'})
+        self.assertEqual([row['note'] for row in topups.data['results']], ['December'])
+        self.assertEqual(topups.data['results'][0]['created_by_name'], 'Admin')
+
+    def test_a_call_row_names_the_lead(self):
+        self.client.force_authenticate(self.admin)
+        rows = self.client.get('/api/call-minutes/history/', {'type': 'deduction'}).data['results']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['amount'], -90)
+        self.assertEqual(rows[0]['lead_id'], self.lead.id)
+        self.assertEqual(rows[0]['lead_name'], 'Test Lead')
+
+    def test_others_see_only_their_own(self):
+        response = self.client.get('/api/call-minutes/history/')
+        self.assertEqual(response.data['count'], 2)
+        self.assertEqual({row['user'] for row in response.data['results']}, {self.counselor.id})
+        # Asking for someone else's gives nothing.
+        other = self.client.get('/api/call-minutes/history/', {'user': self.admin.id})
+        self.assertEqual(other.data['count'], 0)
+
+    def test_needs_sign_in(self):
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.get('/api/call-minutes/history/').status_code, 401)

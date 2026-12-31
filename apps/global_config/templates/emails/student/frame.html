@@ -1,0 +1,55 @@
+{% comment %}
+The website's (skillshikshya.com) email design without the words: logo, card
+with a coloured shadow, social links, footer and the signature under the card.
+Everything comes from `design` (Email templates › Design). Blocks: subject,
+preheader, body (table rows inside the card). base.html fills it for the
+student emails; emails a counselor writes to a lead put their own text in it.
+{% endcomment %}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="color-scheme" content="light">
+<title>{% block subject %}{% endblock %}</title>
+<!--[if !mso]><!-->
+<style>
+  @import url("https://fonts.googleapis.com/css2?family=Fustat:wght@200..800&display=swap");
+  @import url("https://fonts.googleapis.com/css2?family=Outfit:wght@100..900&display=swap");
+</style>
+<!--<![endif]-->
+</head>
+<body style="margin: 0; padding: 0; font-family: 'Outfit', Arial, sans-serif; background-color: #f4f4f4; -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%;">
+<div style="display: none; max-height: 0; overflow: hidden; opacity: 0; color: transparent;">{% block preheader %}{% endblock %}</div>
+<table role="presentation" style="width: 100%; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt;">
+  <tr>
+    <td style="padding: 20px 10px;">
+      <table role="presentation" style="width: 100%; max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 12px; box-shadow: 0px 6px 0px 0px {{ design.brand_color }}; border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt;">
+        {% if design.logo_url %}
+        <tr>
+          <td style="padding: 40px 40px 20px 40px; text-align: left;">
+            <img src="{{ design.logo_url }}" alt="{{ org.name }}" style="height: 41px; width: auto; max-width: 220px; display: block; border: 0; outline: none; text-decoration: none; -ms-interpolation-mode: bicubic;" />
+          </td>
+        </tr>
+        {% endif %}
+{% block body %}{% endblock %}
+        {% if design.socials %}
+        <tr>
+          <td style="padding: 36px 40px 24px 40px;">
+            {% for social in design.socials %}{% if social.url and social.icon %}<a href="{{ social.url }}" style="display: inline-block; margin-right: 12px; text-decoration: none;"><img src="{{ social.icon }}" alt="{{ social.network|capfirst }}" style="height: auto; width: 25px; display: inline-block; border: 0;" /></a>{% endif %}{% endfor %}
+          </td>
+        </tr>
+        {% endif %}
+        <tr>
+          <td style="padding: {% if design.socials %}0{% else %}24px{% endif %} 40px 40px 40px;">
+            {% if design.contact_email %}<p style="font-size: 12px; color: #6b7280; line-height: 1.5; margin: 0 0 8px 0; font-family: 'Outfit', Arial, sans-serif;">Questions or faq? Contact us at <a href="mailto:{{ design.contact_email }}" style="color: {{ design.brand_color }}; text-decoration: none;">{{ design.contact_email }}</a>.</p>{% endif %}
+            {% if design.copyright_name %}<p style="font-size: 12px; color: #5d585b; line-height: 1; margin: 16px 0 4px 0; font-family: 'Outfit', Arial, sans-serif;">Copyright © {% now "Y" %} {{ design.copyright_name }}. All rights reserved.</p>{% endif %}
+            {% if design.credit_name %}<p style="font-size: 12px; color: #5d585b; line-height: 1; margin: 0; font-family: 'Outfit', Arial, sans-serif;">Made with <span style="color: #ef4444;">❤️</span> by {% if design.credit_url %}<a href="{{ design.credit_url }}" style="color: {{ design.brand_color }}; text-decoration: none; font-weight: 800;">{{ design.credit_name }}</a>{% else %}<strong>{{ design.credit_name }}</strong>{% endif %}</p>{% endif %}
+          </td>
+        </tr>
+      </table>
+      {% if design.has_signature %}{% include "emails/student/_signature.html" with design=design only %}{% endif %}
+    </td>
+  </tr>
+</table>
+</body>
+</html>

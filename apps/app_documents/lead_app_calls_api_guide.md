@@ -9,6 +9,9 @@ All CRUD endpoints are nested under a specific lead. A flat cross-lead call log 
 | Method | Endpoint | Description | Access |
 |--------|----------|-------------|--------|
 | GET | `/api/calls/` | **All calls across leads** (paginated, newest first) | Authenticated |
+| GET | `/api/calls/summary/` | Totals, daily activity and top callers for the filtered log | Same as the call log |
+| GET | `/api/calls/export/` | Download every matching call as CSV | Same as the call log |
+| GET | `/api/calls/branches/` | Branch IDs and names for the Calls filter | Staff |
 | GET | `/api/leads/{lead_id}/calls/` | List calls for one lead (paginated) | Authenticated |
 | POST | `/api/leads/{lead_id}/calls/` | Add a call (consumes call minutes) | Staff or `lead.add_leadcall` permission |
 | GET | `/api/leads/{lead_id}/calls/{id}/` | Get call detail | Authenticated |
@@ -18,14 +21,15 @@ All CRUD endpoints are nested under a specific lead. A flat cross-lead call log 
 
 ## Global Call Log — `GET /api/calls/`
 
-Read-only list of every call across all leads, **branch-scoped** (staff see all / `?branch_id=X`; non-staff locked to their branch). Ordered by `call_timestamp` descending by default.
+Read-only list of calls in the current workspace. Staff see every branch in that workspace and can narrow with `?branch_id=X`. Non-staff with an assigned branch can only see calls in that branch. The lead's branch takes precedence over the call's branch. Ordered by `call_timestamp` descending by default.
 
 **Query params:**
 
 | Parameter | Description |
 |-----------|-------------|
-| `direction` | `inbound` or `outbound` |
+| `direction` | `inbound`, `outbound` or `whatsapp` |
 | `created_by` | User ID — calls logged by that user |
+| `branch_id` | Branch ID. A non-staff user's branch restriction still applies. |
 | `student` | Student ID — calls on the lead linked to that student |
 | `lead` | Lead ID |
 | `call_timestamp__gte` / `__lte` | Date/time range (ISO 8601) |
@@ -45,15 +49,37 @@ Read-only list of every call across all leads, **branch-scoped** (staff see all 
     "caller": "Shikhar",
     "phone_number": "9877700111",
     "duration_seconds": 270,
+    "duration_formatted": "04:30",
     "outcome": "Interested",
     "notes": "",
-    "branch": 1,
     "created_by": 9,
     "created_by_name": "Shikhar"
 }
 ```
 
-The `lead` field is auto-set from the URL. `created_by` is auto-set to the requesting user.
+## Call Summary — `GET /api/calls/summary/`
+
+Returns an unpaginated object using the same filters, search and access rules as the list. A call is connected when its duration is greater than zero. The average includes zero-second calls. The inbound and outbound fields count those directions, while the total also includes WhatsApp calls.
+
+```json
+{
+    "total_calls": 3, "inbound": 1, "outbound": 2,
+    "total_seconds": 330, "total_formatted": "00:05:30", "avg_seconds": 110,
+    "connected_calls": 2, "connect_rate": 0.667,
+    "by_day": [{"date": "2026-10-29", "calls": 3, "seconds": 330}],
+    "by_user": [{"user_id": 9, "name": "Sita", "calls": 3, "seconds": 330}]
+}
+```
+
+Dates use `Asia/Kathmandu`. `by_user` contains up to 10 callers ordered by call count. Calls without a logger appear under `user_id: null`, named `Unknown`. An empty result returns zero totals, `00:00:00`, and empty breakdowns.
+
+## Call Export — `GET /api/calls/export/`
+
+Streams every matching call in list order, ignoring `page` and `page_size`. The response is `text/csv; charset=utf-8` with a UTF-8 BOM and a filename of `calls-YYYY-MM-DD.csv` using the Nepal date. The columns are Date & time (NPT), Direction, Lead, Reference, Phone, Caller, Logged by, Duration (MM:SS), Seconds, Outcome, Notes and Recording. Text that could be interpreted as a spreadsheet formula is escaped.
+
+### Branch access review
+
+A non-staff user without an assigned branch currently sees calls from every branch in the workspace they can access. This applies to the list, summary and export. It may expose other branches' lead names, phone numbers and notes. A follow-up should deny call-log access when a non-staff user lacks a branch and require an administrator to assign one. This change preserves the current unassigned-user behavior. The nested lead-call and recording endpoints still use their existing workspace permissions.
 
 ## Call Minutes Deduction
 

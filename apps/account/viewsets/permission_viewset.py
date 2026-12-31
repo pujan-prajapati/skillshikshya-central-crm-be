@@ -1,32 +1,30 @@
-from django.contrib.auth.models import Permission
-from rest_framework import viewsets
-from rest_framework.permissions import IsAdminUser
-from rest_framework import mixins
+from rest_framework import mixins, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from apps.account import rights
 from apps.account.serializers.permission_serializer import PermissionSerializer
 from apps.global_config.pagination import CustomPagination
+from apps.global_config.permissions import ReadRights
+
+# Who edits roles needs the list of rights to pick from.
+ROLE_EDITORS = ('auth.add_group', 'auth.change_group')
 
 
-class PermissionViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
-    # queryset = Permission.objects.select_related('content_type').all()  # all
-    # queryset = Permission.objects.filter(content_type__app_label__in=['account', 'auth'])  # app wise 
-    queryset = Permission.objects.filter(content_type__model__in=[
-        'user', 'group', 'permission', 'otp',
-        'branch',
-        'course',
-        'leadsource', 'campaign', 'leadstatus', 'leadpriority',
-        'leadtag', 'leadtype', 'learningmode', 'institution',
-        'province', 'city', 'lead', 'leadcourseinterest',
-        'enrollment', 'payment', 'leadcall', 'leadactivity',
-        'followup', 'leaddocument', 'notification',
-        'student', 'studentdocument', 'attendance',
-    ]
-    ).exclude(  # exclude by
-        content_type__app_label='auth',
-        codename__in=['add_permission', 'change_permission', 'delete_permission'],
-    )#.exclude(
-    #     codename__startswith='delete_',
-    #     content_type__model__in=['user', 'group', 'branch'],
-    # )
+class PermissionViewSet(ReadRights, mixins.ListModelMixin, viewsets.GenericViewSet):
+    """The rights Settings › Roles offers (apps.account.rights).
+
+    GET permissions/          every right, paged, each with its section, group title, label and description
+    GET permissions/grouped/  the same, as the Roles screen shows them: sections › groups › rights
+    """
+
+    read_perm = ROLE_EDITORS
+    queryset = rights.offered().order_by('content_type__app_label', 'content_type__model', 'id')
     serializer_class = PermissionSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAuthenticated]
     pagination_class = CustomPagination
+
+    @action(detail=False, methods=['get'], pagination_class=None)
+    def grouped(self, request):
+        return Response({'sections': rights.grouped()})

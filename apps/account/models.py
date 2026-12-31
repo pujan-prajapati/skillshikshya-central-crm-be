@@ -31,7 +31,8 @@ class User(AbstractBaseUser, PermissionsMixin):
     )
     daily_call_target_min = models.IntegerField(null=True, blank=True)
     monthly_enrollment_target = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
-    call_seconds_balance = models.IntegerField(default=0)
+    # The workspaces this user may open (admins open every one).
+    workspaces = models.ManyToManyField('workspace.Workspace', blank=True, related_name='users')
     designation = models.CharField(max_length=150, null=True, blank=True)
     phone = models.CharField(max_length=20, null=True, blank=True)
     shift_start = models.TimeField(null=True, blank=True)
@@ -51,6 +52,9 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
+    # False for someone added in the app until they open their invite and set a
+    # password; they can't sign in before that.
+    email_verified = models.BooleanField(default=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -66,5 +70,44 @@ class User(AbstractBaseUser, PermissionsMixin):
     def __str__(self):
         return self.name
 
+    @property
+    def call_seconds_balance(self):
+        """Call seconds left in the current workspace (each workspace has its own)."""
+        from apps.callminutes.balances import balance_of
+
+        return balance_of(self)
 
 
+class EmailChangeRequest(models.Model):
+    """A change to a user's sign-in email (apps.account.email_change).
+
+    An administrator's change is approved at once; one asked for by someone
+    else with user rights waits for an administrator. Kept for the record.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Waiting for approval'
+        APPROVED = 'approved', 'Approved'
+        REJECTED = 'rejected', 'Rejected'
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='email_changes')
+    old_email = models.EmailField(max_length=255)
+    new_email = models.EmailField(max_length=255)
+    reason = models.TextField()
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
+    requested_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, related_name='email_changes_requested',
+    )
+    decided_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='email_changes_decided',
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    reject_reason = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = 'email_change_requests'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.old_email} → {self.new_email}'
