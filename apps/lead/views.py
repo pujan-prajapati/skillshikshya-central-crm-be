@@ -1,8 +1,12 @@
 import csv
 from datetime import datetime
+from io import StringIO
 
-from django.http import HttpResponse
+from django.db.models import Count, Sum, Q, Max, CharField, Value as V
+from django.db.models.functions import TruncDate, Coalesce
+from django.http import HttpResponse, StreamingHttpResponse
 from django.utils import timezone
+from zoneinfo import ZoneInfo
 
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -12,6 +16,7 @@ from rest_framework.response import Response
 
 from django_filters.rest_framework import DjangoFilterBackend
 
+from apps.callminutes.utils import format_duration
 from apps.lead.models import (
     LearningMode, Institution, Province, City, LeadSource, Campaign, LeadStatus, LeadPriority,
     LeadTag, LeadType, Lead, LeadCourseInterest, Enrollment, Payment,
@@ -301,6 +306,125 @@ class GlobalCallViewSet(viewsets.ReadOnlyModelViewSet):
         if self.action in ['list', 'retrieve']:
             return [IsAuthenticated()]
         return [IsAuthenticated(), IsStaffOrHasPermission()]
+
+    @action(detail=False, methods=['get'])
+    def summary(self, request):
+        """Aggregate call stats for the current (filtered) scope — US-1."""
+        queryset = self.filter_queryset(self.get_queryset())
+
+        agg = queryset.aggregate(
+            total_calls=Count('id'),
+            inbound=Count('id', filter=Q(direction='inbound')),
+            outbound=Count('id', filter=Q(direction='outbound')),
+            total_seconds=Sum('duration_seconds'),
+            connected_calls=Count('id', filter=Q(duration_seconds__gt=0)),
+        )
+
+        total_calls = agg['total_calls'] or 0
+        total_seconds = agg['total_seconds'] or 0
+        connected_calls = agg['connected_calls'] or 0
+
+        avg_seconds = (total_seconds // total_calls) if total_calls else 0
+        connect_rate = (connected_calls / total_calls) if total_calls else 0.0
+
+        # Calls per day, bucketed in Nepal time (server is UTC).
+        by_day = list(
+            queryset.annotate(
+                date=TruncDate('call_timestamp', tzinfo=ZoneInfo('Asia/Kathmandu'))
+            )
+            .values('date')
+            .annotate(calls=Count('id'), seconds=Sum('duration_seconds'))
+            .order_by('date')
+        )
+
+        # Top 10 callers by number of calls.
+        by_user_rows = list(
+            queryset.values('created_by')
+            .annotate(
+                calls=Count('id'),
+                seconds=Sum('duration_seconds'),
+                name=Coalesce(Max('created_by__name'), V('Unknown', output_field=CharField())),
+            )
+            .order_by('-calls')[:10]
+        )
+        by_user = [
+            {
+                'user_id': row['created_by'],
+                'name': row['name'],
+                'calls': row['calls'],
+                'seconds': row['seconds'] or 0,
+            }
+            for row in by_user_rows
+        ]
+
+        return Response({
+            'total_calls': total_calls,
+            'inbound': agg['inbound'] or 0,
+            'outbound': agg['outbound'] or 0,
+            'total_seconds': total_seconds,
+            'total_formatted': format_duration(total_seconds),
+            'avg_seconds': avg_seconds,
+            'connected_calls': connected_calls,
+            'connect_rate': round(connect_rate, 3),
+            'by_day': by_day,
+            'by_user': by_user,
+        })
+
+    @action(detail=False, methods=['get'])
+    def export(self, request):
+        """Stream the filtered calls as a CSV (BOM-prefixed, formula-safe)."""
+        queryset = self.filter_queryset(self.get_queryset()).select_related(
+            'lead', 'created_by', 'branch',
+        )
+
+        filename = f"calls-{datetime.now().strftime('%Y-%m-%d')}.csv"
+
+        def escape(cell):
+            # Neutralise spreadsheet formula injection.
+            if isinstance(cell, str) and cell and cell[0] in '=+-@':
+                return "'" + cell
+            return cell
+
+        def npt(dt):
+            if not dt:
+                return ''
+            return dt.astimezone(ZoneInfo('Asia/Kathmandu')).strftime('%Y-%m-%d %H:%M')
+
+        def generate():
+            buffer = StringIO()
+            writer = csv.writer(buffer)
+            # UTF-8 BOM so Excel reads Devanagari/Nepali names correctly.
+            yield '\ufeff'
+            writer.writerow([
+                'Date & time (NPT)', 'Direction', 'Lead', 'Reference', 'Phone',
+                'Caller', 'Logged by', 'Duration (MM:SS)', 'Seconds', 'Outcome',
+                'Notes', 'Recording',
+            ])
+            yield buffer.getvalue()
+            buffer.seek(0); buffer.truncate()
+            for call in queryset.iterator():
+                writer.writerow([
+                    npt(call.call_timestamp),
+                    call.get_direction_display(),
+                    escape(call.lead.full_name if call.lead else ''),
+                    escape(call.lead.reference_number if call.lead else ''),
+                    call.phone_number,
+                    escape(call.caller),
+                    escape(call.created_by.name if call.created_by else ''),
+                    format_duration(call.duration_seconds),
+                    call.duration_seconds,
+                    escape(call.outcome or ''),
+                    escape(call.notes or ''),
+                    call.recording_url or '',
+                ])
+                yield buffer.getvalue()
+                buffer.seek(0); buffer.truncate()
+
+        response = StreamingHttpResponse(
+            generate(), content_type='text/csv; charset=utf-8'
+        )
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return response
 
 
 class NotificationViewSet(viewsets.ModelViewSet):

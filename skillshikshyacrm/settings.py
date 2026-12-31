@@ -140,9 +140,11 @@ DATABASES = {
         'PASSWORD': os.environ.get('DB_PASSWORD', 'skillshikshyacrm_pass'),
         'HOST': os.environ.get('DB_HOST', 'db'),
         'PORT': os.environ.get('DB_PORT', '5432'),
+        'OPTIONS': {
+            'sslmode': 'require',
+        },
     }
 }
-
 
 # Password validation
 # https://docs.djangoproject.com/en/stable/ref/settings/#auth-password-validators

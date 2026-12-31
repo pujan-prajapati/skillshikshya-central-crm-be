@@ -1,9 +1,11 @@
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from apps.branch.models import Branch
 from apps.course.models import Course
-from apps.lead.models import Lead
+from apps.lead.models import Lead, LeadCall
 
 User = get_user_model()
 
@@ -196,3 +198,160 @@ class GlobalCallListTests(APITestCase):
         self.client.force_authenticate(other_admin)
         response = self.client.get('/api/calls/')
         self.assertNotIn(self.recent_call.id, [r['id'] for r in response.data['results']])
+
+
+class GlobalCallSummaryTests(APITestCase):
+    def setUp(self):
+        from datetime import datetime
+
+        self.admin = User.objects.create_user(
+            email='admin@test.com', name='Admin', password='pass', is_staff=True,
+        )
+        self.client.force_authenticate(self.admin)
+        self.branch = Branch.objects.create(name='Biratnagar', code='BRT')
+        self.lead = Lead.objects.create(full_name='Call Person', phone='9811111111')
+
+        # 20:00 UTC on 2026-10-28 -> 01:45 NPT on 2026-10-29
+        oct28_20utc = timezone.make_aware(datetime(2026, 10, 28, 20, 0, 0))
+        self.zero_call = LeadCall.objects.create(
+            lead=self.lead, call_timestamp=oct28_20utc, direction='outbound',
+            caller='Sita', phone_number='9811111111', duration_seconds=0,
+            outcome='answered', created_by=self.admin, branch=self.branch,
+        )
+        # 21:00 UTC on 2026-10-28 -> 02:45 NPT on 2026-10-29
+        oct28_21utc = timezone.make_aware(datetime(2026, 10, 28, 21, 0, 0))
+        self.normal_call = LeadCall.objects.create(
+            lead=self.lead, call_timestamp=oct28_21utc, direction='inbound',
+            caller='Ram', phone_number='9822222222', duration_seconds=270,
+            outcome='interested', created_by=self.admin, branch=self.branch,
+        )
+
+    def test_summary_totals(self):
+        response = self.client.get('/api/calls/summary/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.data
+        self.assertEqual(data['total_calls'], 2)
+        self.assertEqual(data['inbound'], 1)
+        self.assertEqual(data['outbound'], 1)
+        self.assertEqual(data['total_seconds'], 270)
+        self.assertEqual(data['total_formatted'], '04:30')
+        self.assertEqual(data['avg_seconds'], 135)
+        self.assertEqual(data['connected_calls'], 1)
+        self.assertEqual(data['connect_rate'], 0.5)
+        # Both calls fall on 2026-10-29 in Nepal time.
+        self.assertEqual(len(data['by_day']), 1)
+        self.assertEqual(data['by_day'][0]['date'], '2026-10-29')
+        self.assertEqual(data['by_day'][0]['calls'], 2)
+        self.assertEqual(data['by_day'][0]['seconds'], 270)
+
+    def test_summary_empty_returns_zeros(self):
+        LeadCall.objects.all().delete()
+        response = self.client.get('/api/calls/summary/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.data
+        self.assertEqual(data['total_calls'], 0)
+        self.assertEqual(data['inbound'], 0)
+        self.assertEqual(data['outbound'], 0)
+        self.assertEqual(data['total_seconds'], 0)
+        self.assertEqual(data['total_formatted'], '00:00')
+        self.assertEqual(data['avg_seconds'], 0)
+        self.assertEqual(data['connected_calls'], 0)
+        self.assertEqual(data['connect_rate'], 0.0)
+        self.assertEqual(data['by_day'], [])
+        self.assertEqual(data['by_user'], [])
+
+
+class GlobalCallExportTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            email='admin@test.com', name='Admin', password='pass', is_staff=True,
+        )
+        self.client.force_authenticate(self.admin)
+        self.branch = Branch.objects.create(name='Biratnagar', code='BRT')
+        self.lead = Lead.objects.create(full_name='सीता', phone='9811111111')
+        self.call = LeadCall.objects.create(
+            lead=self.lead, call_timestamp=timezone.now(), direction='outbound',
+            caller='राम', phone_number='9811111111', duration_seconds=259,
+            outcome='interested', notes='=HYPERLINK("http://evil.com")',
+            created_by=self.admin, branch=self.branch,
+        )
+
+    def test_export_csv_content_type_and_header(self):
+        response = self.client.get('/api/calls/export/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Type'], 'text/csv; charset=utf-8')
+        self.assertTrue(
+            response['Content-Disposition'].startswith('attachment; filename="calls-'),
+        )
+        content = response.content.decode('utf-8-sig')
+        lines = content.strip().splitlines()
+        self.assertEqual(
+            lines[0],
+            'Date & time (NPT),Direction,Lead,Reference,Phone,Caller,Logged by,Duration (MM:SS),Seconds,Outcome,Notes,Recording',
+        )
+        self.assertEqual(len(lines), 2)
+
+    def test_export_neutralises_formula_injection(self):
+        response = self.client.get('/api/calls/export/')
+        content = response.content.decode('utf-8-sig')
+        self.assertIn("'=HYPERLINK", content)
+
+    def test_export_respects_filters(self):
+        response = self.client.get('/api/calls/export/?direction=inbound')
+        content = response.content.decode('utf-8-sig')
+        lines = content.strip().splitlines()
+        self.assertEqual(len(lines), 1)
+
+    def test_export_bom_present(self):
+        response = self.client.get('/api/calls/export/')
+        self.assertTrue(response.content.startswith(b'\xef\xbb\xbf'))
+
+
+class GlobalCallBranchScopingTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            email='admin@test.com', name='Admin', password='pass', is_staff=True,
+        )
+        self.branch_a = Branch.objects.create(name='Biratnagar', code='BRT')
+        self.branch_b = Branch.objects.create(name='Dharan', code='DHR')
+        self.lead_a = Lead.objects.create(full_name='Lead A', phone='9811111111')
+        self.lead_b = Lead.objects.create(full_name='Lead B', phone='9822222222')
+        self.call_a = LeadCall.objects.create(
+            lead=self.lead_a, call_timestamp=timezone.now(), direction='outbound',
+            caller='Sita', phone_number='9811111111', duration_seconds=100,
+            created_by=self.admin, branch=self.branch_a,
+        )
+        self.call_b = LeadCall.objects.create(
+            lead=self.lead_b, call_timestamp=timezone.now(), direction='outbound',
+            caller='Ram', phone_number='9822222222', duration_seconds=200,
+            created_by=self.admin, branch=self.branch_b,
+        )
+
+    def _make_branch_user(self, branch):
+        user = User.objects.create_user(
+            email=f'user{branch.id}@test.com', name=f'User {branch.name}',
+            password='x', branch=branch,
+        )
+        return user
+
+    def test_non_staff_sees_own_branch_calls_in_list(self):
+        user = self._make_branch_user(self.branch_a)
+        self.client.force_authenticate(user)
+        response = self.client.get('/api/calls/')
+        ids = [r['id'] for r in response.data['results']]
+        self.assertIn(self.call_a.id, ids)
+        self.assertNotIn(self.call_b.id, ids)
+
+    def test_non_staff_sees_own_branch_calls_in_summary(self):
+        user = self._make_branch_user(self.branch_a)
+        self.client.force_authenticate(user)
+        response = self.client.get('/api/calls/summary/')
+        self.assertEqual(response.data['total_calls'], 1)
+
+    def test_non_staff_sees_own_branch_calls_in_export(self):
+        user = self._make_branch_user(self.branch_a)
+        self.client.force_authenticate(user)
+        response = self.client.get('/api/calls/export/')
+        content = response.content.decode('utf-8-sig')
+        lines = content.strip().splitlines()
+        self.assertEqual(len(lines), 2)
