@@ -9,6 +9,8 @@ All CRUD endpoints are nested under a specific lead. A flat cross-lead call log 
 | Method | Endpoint | Description | Access |
 |--------|----------|-------------|--------|
 | GET | `/api/calls/` | **All calls across leads** (paginated, newest first) | Authenticated |
+| GET | `/api/calls/summary/` | Aggregate call stats for the filtered scope | Authenticated |
+| GET | `/api/calls/export/` | Stream the filtered calls as a CSV | Authenticated |
 | GET | `/api/leads/{lead_id}/calls/` | List calls for one lead (paginated) | Authenticated |
 | POST | `/api/leads/{lead_id}/calls/` | Add a call (consumes call minutes) | Staff or `lead.add_leadcall` permission |
 | GET | `/api/leads/{lead_id}/calls/{id}/` | Get call detail | Authenticated |
@@ -54,6 +56,43 @@ Read-only list of every call across all leads, **branch-scoped** (staff see all 
 ```
 
 The `lead` field is auto-set from the URL. `created_by` is auto-set to the requesting user.
+
+### GET `/api/calls/summary/` — Aggregate call stats
+
+Returns one unpaginated object with team call totals for the current (filtered + branch-scoped) scope. All arithmetic is done in the database.
+
+**Response:**
+```json
+{
+  "total_calls": 128,
+  "inbound": 40,
+  "outbound": 88,
+  "total_seconds": 30215,
+  "total_formatted": "08:23:35",
+  "avg_seconds": 236,
+  "connected_calls": 110,
+  "connect_rate": 0.859,
+  "by_day": [ { "date": "2026-10-28", "calls": 14, "seconds": 3310 } ],
+  "by_user": [ { "user_id": 9, "name": "Shikhar", "calls": 40, "seconds": 9800 } ]
+}
+```
+
+- `connect_rate` = connected calls (duration > 0s) ÷ total calls.
+- Days are bucketed in Nepal time (`Asia/Kathmandu`) even though the server runs UTC.
+- Calls without a `created_by` appear in `by_user` as `user_id: null`, `name: "Unknown"`.
+- Branch scoping applies: non-staff users see only their own branch's calls.
+
+### GET `/api/calls/export/` — Export filtered calls as CSV
+
+Streams all calls matching the current filters (across every page) as a CSV file named `calls-YYYY-MM-DD.csv`.
+
+**Columns (in order):**
+`Date & time (NPT)` · `Direction` · `Lead` · `Reference` · `Phone` · `Caller` · `Logged by` · `Duration (MM:SS)` · `Seconds` · `Outcome` · `Notes` · `Recording`
+
+- UTF-8 BOM is written first so Excel reads Nepali (Devanagari) names correctly.
+- Any text cell starting with `=`, `+`, `-` or `@` is prefixed with `'` so it is treated as plain text, never a formula.
+- Uses `select_related` + `.iterator()` so it streams without one query per row.
+- Branch scoping applies: non-staff users see only their own branch's calls.
 
 ## Call Minutes Deduction
 
