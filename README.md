@@ -33,6 +33,7 @@ docker exec -it skillshikshyacrm_web python manage.py createsuperuser
 ```
 
 The API is now available at `http://localhost:8188`.
+Live updates (`/ws/live/`, `apps/live`) run on `http://localhost:8189` (service `realtime`); restart it after changing `apps/live`.
 
 ---
 
@@ -134,7 +135,7 @@ crm-skillshikshya-backend/
 ├── apps/
 │   ├── account/           # User auth, groups, permissions
 │   ├── course/            # Course management
-│   ├── branch/            # Branch/location management
+│   ├── branch/            # Old branches (model and data only; no API)
 │   ├── course/            # Course management
 │   ├── lead/              # Lead management (source, campaign, status, calls, activities, followups)
 │   ├── leadreport/        # Reports & analytics (overview, trends, revenue, conversion, counselor performance)
@@ -185,13 +186,9 @@ Base URL: `http://localhost:8188`
 |----------|--------|-------------|
 | `/api/courses/` | GET/POST | List/Create courses |
 | `/api/courses/{id}/` | GET/PUT/PATCH/DELETE | CRUD |
-
-### Branches
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/branches/` | GET/POST | List/Create branches |
-| `/api/branches/{id}/` | GET/PUT/PATCH/DELETE | CRUD |
+| `/api/course-batches/{id}/` | DELETE | Permanent delete of the batch with its enrollments, payments, invoices, certificates and seat history; students left with nothing go too (`course.delete_coursebatch`) |
+| `/api/course-batches/{id}/delete-check/` | GET | Counts of what deleting the batch would remove |
+| `/api/certificates/{id}/` | DELETE | Permanent delete; email logs are unlinked (`course.delete_certificate`) |
 
 ### Leads
 
@@ -209,7 +206,6 @@ Base URL: `http://localhost:8188`
 | `/api/lead-statuses/` | GET/POST | Lead statuses (config) |
 | `/api/lead-priorities/` | GET/POST | Lead priorities (config) |
 | `/api/lead-tags/` | GET/POST | Lead tags (config) |
-| `/api/lead-types/` | GET/POST | Lead types (config, dynamic) |
 | `/api/leads/{id}/calls/` | GET/POST | Lead calls |
 | `/api/leads/{id}/activities/` | GET/POST | Lead activities |
 | `/api/leads/{id}/followups/` | GET/POST | Lead followups |
@@ -217,13 +213,15 @@ Base URL: `http://localhost:8188`
 | `/api/leads/{id}/course-interests/` | GET/POST | Course interests |
 | `/api/leads/{id}/enrollments/` | GET/POST | Enrollments (with computed fees) |
 | `/api/leads/{id}/enrollments/{eid}/payments/` | GET/POST | Enrollment payments |
+| `/api/leads/{id}/enrollments/{eid}/payments/{pid}/` | DELETE | Permanent delete with its receipt and online payment; needs `{"reason"}` in the body or `?reason=`; adds a "Payment deleted" history row (`lead.delete_payment`) |
 
 ### Students
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/students/` | GET/POST | List/Create students |
-| `/api/students/{id}/` | GET/PUT/PATCH/DELETE | CRUD |
+| `/api/students/{id}/` | GET/PUT/PATCH/DELETE | CRUD (DELETE = permanent: the student with every enrollment, payment, invoice, certificate and document; the lead stays and is no longer converted) |
+| `/api/students/{id}/delete-check/` | GET | Counts of what deleting the student would remove |
 | `/api/students/export_csv/` | GET | Export to CSV |
 | `/api/students/{id}/documents/` | GET/POST | Student documents |
 
@@ -233,7 +231,7 @@ Base URL: `http://localhost:8188`
 |----------|--------|-------------|
 | `/api/reports/overview/` | GET | Dashboard summary snapshot |
 | `/api/reports/leads-by-status/` , `/api/reports/leads-by-source/` | GET | Breakdowns |
-| `/api/reports/leads-by-type/` , `/api/reports/leads-by-branch/` | GET | Breakdowns |
+| `/api/reports/leads-by-type/` | GET | Breakdowns |
 | `/api/reports/leads-by-campaign/` , `/api/reports/leads-by-counselor/` | GET | Breakdowns |
 | `/api/reports/lead-trend/` | GET | Leads / conversions / revenue over time |
 | `/api/reports/revenue/` | GET | Collected & outstanding revenue |
@@ -277,7 +275,6 @@ Base URL: `http://localhost:8188`
 |------|-------------|
 | `apps/app_documents/account_app_apis_guide.md` | Auth, users, groups, permissions |
 | `apps/app_documents/course_app_apis_guide.md` | Courses |
-| `apps/app_documents/branch_app_apis_guide.md` | Branches |
 | `apps/app_documents/lead_app_apis_guide.md` | Leads (config, child records, filters, CSV) |
 | `apps/app_documents/student_app_apis_guide.md` | Students (profiles, documents, CSV) |
 | `apps/app_documents/leadreport_app_apis_guide.md` | Reports & analytics (overview, trends, revenue, conversion) |

@@ -21,6 +21,7 @@ CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', 'redis://redis:6
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
+# Beat times below are in UTC, whatever TIME_ZONE is.
 CELERY_TIMEZONE = 'UTC'
 
 CELERY_BEAT_SCHEDULE = {
@@ -28,13 +29,60 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'apps.lead.tasks.send_followup_reminders_task',
         'schedule': 300,  # every 5 minutes
     },
-    # OrbitChat lead sync — runs hourly on NPT hour boundaries.
-    # minute=15 UTC == minute 0 Nepal time (UTC+5:45).
-    # Enable/disable via Django Admin -> Orbitchat -> Sync states -> is_enabled
-    # (no restart needed; automatic runs no-op while disabled).
-    'poll-orbitchat-leads-hourly': {
+    # In-app alert (with a sound) for follow-ups still open after their time.
+    'send-missed-followup-alerts-every-5-minutes': {
+        'task': 'apps.lead.tasks.send_missed_followup_alerts_task',
+        'schedule': 300,
+    },
+    # Follow-ups still open at 6 PM (or after their own later time) move to the next working day.
+    'carry-over-missed-followups-every-5-minutes': {
+        'task': 'apps.lead.tasks.carry_over_missed_followups_task',
+        'schedule': 300,
+    },
+    # Bucket list: task reminders, and overdue notices (each once).
+    'send-task-reminders-every-5-minutes': {
+        'task': 'apps.tasks.tasks.send_task_reminders_task',
+        'schedule': 300,
+    },
+    # Bucket list morning summary in the bell: daily at UTC 03:15 == NPT 09:00.
+    'send-task-summary-daily': {
+        'task': 'apps.tasks.tasks.send_task_summary_task',
+        'schedule': crontab(hour=3, minute=15),
+    },
+    # Payment reminders: daily at UTC 03:15 == NPT 09:00. Off until turned on
+    # in Django Admin -> Lead -> Payment reminder settings.
+    'send-payment-reminders-daily': {
+        'task': 'apps.lead.tasks.send_payment_reminders_task',
+        'schedule': crontab(hour=3, minute=15),
+    },
+    # Orbit chat: new contacts with a phone number become leads. Off until
+    # turned on in Settings › Orbit chat. Every 5 minutes over the last 2 days,
+    # and nightly at UTC 20:45 == NPT 02:30 over the last 30 days.
+    'poll-orbitchat-leads': {
         'task': 'apps.orbitchat.tasks.poll_orbitchat_leads_task',
-        'schedule': crontab(minute=15),  # UTC 07:15 == NPT 13:00
+        'schedule': 300,
+    },
+    'recheck-orbitchat-leads-nightly': {
+        'task': 'apps.orbitchat.tasks.poll_orbitchat_leads_task',
+        'schedule': crontab(hour=20, minute=45),
+        'kwargs': {'days': 30},
+    },
+    # Online fee payments Fonepay signed as paid but couldn't confirm yet.
+    'recheck-online-payments': {
+        'task': 'apps.lead.tasks.recheck_online_payments_task',
+        'schedule': 600,
+    },
+    # Voice note recordings that no voice note points to: nightly at
+    # UTC 20:15 == NPT 02:00, when nobody is recording. See apps/lead/voice_sweep.py.
+    'sweep-voice-note-files-nightly': {
+        'task': 'apps.lead.tasks.sweep_voice_note_files_task',
+        'schedule': crontab(hour=20, minute=15),
+    },
+    # SMS/WhatsApp bulk sends whose next message is overdue (the worker
+    # restarted mid-send): carry on. See apps/lead/messaging.py.
+    'resume-message-batches': {
+        'task': 'apps.lead.tasks.resume_message_batches_task',
+        'schedule': 300,
     },
 }
 
@@ -42,6 +90,10 @@ CELERY_BEAT_SCHEDULE = {
 # Email
 
 EMAIL_BACKEND = os.environ.get('EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend')
+# SMTP goes through the server saved on the CRM Settings page (falls back to
+# the values below). Console/test backends are left as they are.
+if EMAIL_BACKEND == 'django.core.mail.backends.smtp.EmailBackend':
+    EMAIL_BACKEND = 'apps.global_config.mail.SavedSettingsEmailBackend'
 EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
 EMAIL_PORT = int(os.environ.get('EMAIL_PORT', 587))
 EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() in ('true', '1', 'yes')
@@ -58,6 +110,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-change-me')
+# Encrypts passwords and keys saved on the Settings page. Uses SECRET_KEY when blank.
+SETTINGS_ENCRYPTION_KEY = os.environ.get('SETTINGS_ENCRYPTION_KEY', '')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG', 'True').lower() in ('true', '1', 'yes')
@@ -66,6 +120,11 @@ if DEBUG:
     ALLOWED_HOSTS = ['*']
 else:
     ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+
+# Sign-in cookies are sent over HTTPS only, unless DEBUG is on (local http).
+AUTH_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
 
 
 # Application definition
@@ -92,8 +151,12 @@ INSTALLED_APPS = [
     'apps.invoices',
     'apps.lead',
     'apps.leadreport',
+    'apps.live',
     'apps.orbitchat',
+    'apps.otj',
+    'apps.workspace',
     'apps.student',
+    'apps.tasks',
 ]
 
 MIDDLEWARE = [
@@ -103,6 +166,8 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'apps.workspace.middleware.WorkspaceMiddleware',
+    'apps.live.middleware.LiveMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -168,7 +233,40 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'en-us'
 
-TIME_ZONE = 'UTC'
+# Days, dates and reports follow Nepal time. Times are still stored in UTC.
+TIME_ZONE = 'Asia/Kathmandu'
+
+
+# Cache. Production sets CACHE_URL to Redis so every web worker shares one
+# cache (the TidyCal bookings, for one). Without it each process keeps its own.
+
+CACHE_URL = os.environ.get('CACHE_URL', '')
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'LOCATION': CACHE_URL,
+        'KEY_PREFIX': 'crm',
+    } if CACHE_URL else {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+    },
+}
+
+# Live updates (apps.live). The API, Celery and the realtime service pass
+# messages through this Redis. Without it (tests) they stay in one process.
+CHANNEL_LAYER_URL = os.environ.get('CHANNEL_LAYER_URL', '')
+CHANNEL_LAYERS = {
+    'default': {
+        'BACKEND': 'channels_redis.core.RedisChannelLayer',
+        'CONFIG': {
+            # Each connection waits up to 5 s for a message; redis-py's own
+            # default read timeout is also 5 s, which would drop it.
+            'hosts': [{'address': CHANNEL_LAYER_URL, 'socket_timeout': 15, 'socket_connect_timeout': 5}],
+            'prefix': 'crm-live',
+        },
+    } if CHANNEL_LAYER_URL else {
+        'BACKEND': 'channels.layers.InMemoryChannelLayer',
+    },
+}
 
 USE_I18N = True
 
@@ -193,11 +291,41 @@ AUTH_USER_MODEL = 'account.User'
 
 FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5173')
 
-# OrbitChat Integration
+# Linked from every invoice: its email and its PDF.
+TERMS_URL = os.environ.get('TERMS_URL', 'https://skillshikshya.com/terms-of-service')
 
-ORBITCHAT_API_URL = os.environ.get('ORBITCHAT_API_URL', 'https://base.orbitchat.ai')
-ORBITCHAT_EMAIL = os.environ.get('ORBITCHAT_EMAIL', '')
-ORBITCHAT_PASSWORD = os.environ.get('ORBITCHAT_PASSWORD', '')
+# Completion certificates are checked on the website, like the admin's:
+# its verify page asks the CRM for a number the website doesn't have.
+CERTIFICATE_VERIFY_URL = (
+    os.environ.get('CERTIFICATE_VERIFY_URL') or 'https://skillshikshya.com/verify-certificates/'
+)
+# The website's API, asked whether a new certificate number is taken there
+# already. Empty (local, tests): not asked.
+CERTIFICATE_WEBSITE_API = os.environ.get('CERTIFICATE_WEBSITE_API', '')
+# Google Chat space for certificate notices when none is saved on Settings › Certificate.
+CERTIFICATE_CHAT_WEBHOOK_URL = os.environ.get('CERTIFICATE_CHAT_WEBHOOK_URL', '')
+
+# Orbit chat API. The account is saved on Settings › Orbit chat; this only
+# changes the address (for a local copy of Orbit chat, say).
+
+ORBITCHAT_API_URL = os.environ.get('ORBITCHAT_API_URL') or 'https://workspace.orbitchat.ai'
+
+# SMS (Easy Service) and WhatsApp (Branding Beam): see apps/lead/messaging.py.
+# Admins can save these on Settings › SMS and WhatsApp; each value left blank
+# there uses the one here. A channel with no endpoint or key is "not set up":
+# nothing is sent on it.
+EASY_SERVICE_SMS_ENDPOINT = os.environ.get('EASY_SERVICE_SMS_ENDPOINT', '')
+EASY_SERVICE_SMS_X_API_KEY = os.environ.get('EASY_SERVICE_SMS_X_API_KEY', '')
+# Sender names approved with Nepal Telecom and Ncell.
+NT_SENDER_ID = os.environ.get('NT_SENDER_ID', '')
+NCELL_SENDER_ID = os.environ.get('NCELL_SENDER_ID', '')
+BRANDING_BEAM_ENDPOINT = os.environ.get('BRANDING_BEAM_ENDPOINT', '')
+BRANDING_BEAM_X_API_KEY = os.environ.get('BRANDING_BEAM_X_API_KEY', '')
+# Branding Beam's own "typing" pause before each message, in milliseconds.
+BRANDING_BEAM_DELAY_MS = int(os.environ.get('BRANDING_BEAM_DELAY_MS') or 1500)
+# Secret part of the delivery report address given to the providers:
+# /api/message-reports/<sms|whatsapp>/?token=<this>. Blank: reports are refused.
+MESSAGE_WEBHOOK_TOKEN = os.environ.get('MESSAGE_WEBHOOK_TOKEN', '')
 
 # Public Skill Shikshya course catalog
 PUBLIC_COURSE_API_URL = os.environ.get('PUBLIC_COURSE_API_URL', 'https://base.skillshikshya.com/api/course/')
@@ -234,7 +362,29 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'apps.global_config.pagination.CustomPagination',
     'PAGE_SIZE': 10,
+    'EXCEPTION_HANDLER': 'apps.global_config.exceptions.exception_handler',
+    # Rate limits for sign in, password reset and the lead intake (apps/global_config/throttles.py).
+    'NUM_PROXIES': int(os.environ['NUM_PROXIES']) if os.environ.get('NUM_PROXIES') else None,
+    'DEFAULT_THROTTLE_RATES': {
+        'login': '10/minute',
+        'password_reset': '5/hour',
+        'lead_intake': '120/hour',
+        'fee_page': '300/hour',
+        'fee_pay': '30/hour',
+        'certificate_check': '120/hour',
+    },
 }
+
+# The public lead intake (POST /api/public/lead-intake/) needs this value in an
+# X-Intake-Token header. Unset: the intake only works while DEBUG is on.
+LEAD_INTAKE_TOKEN = os.environ.get('LEAD_INTAKE_TOKEN', '')
+# A second intake token, for the Google Forms script. Its own value, so it can
+# be changed without touching the website's.
+FORM_INTAKE_TOKEN = os.environ.get('FORM_INTAKE_TOKEN', '')
+
+# TidyCal personal access token for the Online counseling page. The token saved
+# on Settings › TidyCal wins over this one.
+TIDYCAL_API_TOKEN = os.environ.get('TIDYCAL_API_TOKEN', '')
 
 
 # SimpleJWT
@@ -247,10 +397,13 @@ SIMPLE_JWT = {
     'BLACKLIST_AFTER_ROTATION': True,
     'AUTH_HEADER_TYPES': ('Bearer',),
     'AUTH_TOKEN_CLASSES': ('rest_framework_simplejwt.tokens.AccessToken',),
+    # Tokens carry a digest of the password; a password change ends them.
+    'CHECK_REVOKE_TOKEN': True,
+    'REVOKE_TOKEN_CLAIM': 'hash_password',
     # Cookie settings
     'AUTH_COOKIE': 'access_token',
     'AUTH_COOKIE_REFRESH': 'refresh_token',
-    'AUTH_COOKIE_SECURE': False,
+    'AUTH_COOKIE_SECURE': AUTH_COOKIE_SECURE,
     'AUTH_COOKIE_HTTP_ONLY': True,
     'AUTH_COOKIE_SAMESITE': 'Lax',
     'AUTH_COOKIE_PATH': '/',
